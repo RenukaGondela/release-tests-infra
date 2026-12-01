@@ -296,15 +296,23 @@ spec:
 
         refresh_cli_from_upgraded_cluster() {
           local expected="${1:-}"
-          local url archive tmp jar t want served deadline matched=false
+          local url="" archive tmp jar t want served deadline matched=false
           want="${expected%.*}"   # target minor, e.g. 1.24
-          url=$(resolve_tkn_url "$(params.TKN_DOWNLOAD_URL)")
           archive="/tmp/tkn-linux-${CLI_ARCH}.tar.gz"
-          echo "Waiting for tkn-cli-serve to serve the upgraded CLI (want ${want:-any}.x) from ${url}"
+          # Resolve URL inside the loop: ConsoleCLIDownload / tkn-cli-serve often lag
+          # CSV Succeeded after upgrade (especially with empty TKN_DOWNLOAD_URL).
+          echo "Waiting for tkn-cli-serve to serve the upgraded CLI (want ${want:-any}.x)"
           deadline=$((SECONDS + 600))
           while (( SECONDS < deadline )); do
             # Wait for the operator's re-roll of tkn-cli-serve to complete.
             oc rollout status deployment/tkn-cli-serve -n openshift-pipelines --timeout=120s 2>/dev/null || true
+
+            if ! url=$(resolve_tkn_url "$(params.TKN_DOWNLOAD_URL)" 2>/dev/null); then
+              echo "  tkn download URL not resolvable yet (ConsoleCLIDownload/route); retrying..."
+              sleep 10
+              continue
+            fi
+
             rm -f "$archive"
             tmp="${archive}.part.$$"; jar=$(mktemp)
             if curl -kfsSL -c "$jar" -b "$jar" "$url" -o "$tmp" 2>/dev/null; then
@@ -313,19 +321,24 @@ spec:
               hash -r
               served=$(${TOOLS_BIN}/opc version 2>/dev/null | sed -n 's/.*Client:[[:space:]]*//p' | head -1)
               if [[ -z "$want" || "$served" == "${want}."* || "$served" == "$want" ]]; then
-                echo "Operator upgraded — tkn-cli-serve serving opc ${served:-unknown}"
+                echo "Operator upgraded — tkn-cli-serve serving opc ${served:-unknown} (from ${url})"
                 matched=true
                 break
               fi
               echo "  tkn-cli-serve still serving opc ${served:-unknown} (want ${want}.x); retrying..."
             else
               rm -f "$jar" "$tmp"
-              echo "  tkn-cli-serve route not ready yet; retrying..."
+              echo "  tkn-cli-serve not ready yet at ${url}; retrying..."
             fi
             sleep 10
           done
-          [[ "$matched" == true ]] \
-            || echo "WARN: tkn-cli-serve did not serve ${want:-target}.x within timeout; using opc ${served:-unknown}"
+          if [[ "$matched" != true ]]; then
+            if [[ -z "$url" ]]; then
+              echo "ERROR: Cannot resolve tkn download URL from cluster within timeout — set TKN_DOWNLOAD_URL in .env" >&2
+              return 1
+            fi
+            echo "WARN: tkn-cli-serve did not serve ${want:-target}.x within timeout; using opc ${served:-unknown}"
+          fi
           echo "  tkn version: $(${TOOLS_BIN}/tkn version 2>/dev/null | head -1 || echo unknown)"
           echo "  opc version: $(${TOOLS_BIN}/opc version 2>/dev/null | head -1 || echo unknown)"
 
